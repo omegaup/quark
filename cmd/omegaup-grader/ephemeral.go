@@ -338,22 +338,16 @@ func (h *ephemeralRunHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 
-		runs, err := ctx.QueueManager.Get(grader.DefaultQueueName)
-		if err != nil {
-			ctx.Log.Error(
-				"Failed to get default queue",
-				map[string]any{
-					"err": err,
-				},
-			)
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
 		var ephemeralRunRequest grader.EphemeralRunRequest
-		if ctx.Config.Grader.Ephemeral.EphemeralRequestLimit > 0 {
-			r.Body = http.MaxBytesReader(w, r.Body, int64(ctx.Config.Grader.Ephemeral.EphemeralRequestLimit))
+		requestBody := r.Body
+		if limit := ctx.Config.Grader.Ephemeral.EphemeralRequestLimit; limit > 0 {
+			requestBody = http.MaxBytesReader(w, r.Body, int64(limit))
 		}
-		if err = json.NewDecoder(r.Body).Decode(&ephemeralRunRequest); err != nil {
+
+		// Read the entire body before decoding it. Decoding a single JSON value
+		// does not guarantee that the decoder consumes trailing bytes.
+		body, err := io.ReadAll(requestBody)
+		if err != nil {
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				ctx.Log.Error(
@@ -367,12 +361,36 @@ func (h *ephemeralRunHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 			ctx.Log.Error(
+				"Error reading run request",
+				map[string]any{
+					"err": err,
+				},
+			)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if err = json.Unmarshal(body, &ephemeralRunRequest); err != nil {
+			ctx.Log.Error(
 				"Error decoding run request",
 				map[string]any{
 					"err": err,
 				},
 			)
 			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		// Do not retrieve the queue or create a run until the entire request
+		// body has been read and validated.
+		runs, err := ctx.QueueManager.Get(grader.DefaultQueueName)
+		if err != nil {
+			ctx.Log.Error(
+				"Failed to get default queue",
+				map[string]any{
+					"err": err,
+				},
+			)
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 		err = h.addAndWaitForRun(ctx, w, &ephemeralRunRequest, runs)

@@ -47,9 +47,10 @@ type V1Config struct {
 // GraderEphemeralConfig represents the configuration for the Grader web interface.
 type GraderEphemeralConfig struct {
 	EphemeralSizeLimit base.Byte
-	// EphemeralRequestLimit bounds the incoming HTTP request body size for
-	// ephemeral runs. The default (2 MiB) is provisional and has not been
-	// validated against real workloads yet.
+	// EphemeralRequestLimit limits the size of the entire incoming HTTP request
+	// body for ephemeral runs. A value of 0 disables the limit. If omitted from
+	// the configuration, the default is 2 MiB. This default is provisional and
+	// has not yet been validated against real production workloads.
 	EphemeralRequestLimit base.Byte
 	CaseTimeLimit         base.Duration
 	OverallWallTimeLimit  base.Duration
