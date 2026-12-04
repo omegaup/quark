@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	base "github.com/omegaup/go-base/v3"
 )
 
 func newTestingContext() *Context {
@@ -40,5 +42,33 @@ func TestConfigSerializability(t *testing.T) {
 	serializedConfig := ctx.Config.String()
 	if len(serializedConfig) == 0 {
 		t.Errorf("Serialized config empty")
+	}
+}
+
+func TestEphemeralRequestLimitDefault(t *testing.T) {
+	config := DefaultConfig()
+	expected := base.Byte(2) * base.Mebibyte
+	if config.Grader.Ephemeral.EphemeralRequestLimit != expected {
+		t.Errorf(
+			"Expected EphemeralRequestLimit %v, got %v",
+			expected,
+			config.Grader.Ephemeral.EphemeralRequestLimit,
+		)
+	}
+}
+
+func TestEphemeralRequestLimitCanBeDisabled(t *testing.T) {
+	config, err := NewConfig(bytes.NewBufferString(
+		`{"Grader":{"Ephemeral":{"EphemeralRequestLimit":0}}}`,
+	))
+	if err != nil {
+		t.Fatalf("Failed to parse config: %v", err)
+	}
+
+	if config.Grader.Ephemeral.EphemeralRequestLimit != 0 {
+		t.Errorf(
+			"Expected EphemeralRequestLimit to be 0, got %v",
+			config.Grader.Ephemeral.EphemeralRequestLimit,
+		)
 	}
 }
