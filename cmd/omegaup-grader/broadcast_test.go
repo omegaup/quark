@@ -14,7 +14,16 @@ import (
 
 type trackingBody struct {
 	io.Reader
-	closed bool
+	closed    bool
+	readToEOF bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == io.EOF {
+		b.readToEOF = true
+	}
+	return n, err
 }
 
 func (b *trackingBody) Close() error {
@@ -63,8 +72,19 @@ func TestBroadcastClosesResponseBody(t *testing.T) {
 			Message: "test message",
 		}
 
-		_ = broadcast(ctx, client, message)
+		err := broadcast(ctx, client, message)
 
+		if statusCode == http.StatusOK && err != nil {
+			t.Errorf("broadcast() returned unexpected error: %v", err)
+		}
+
+		if statusCode != http.StatusOK && err == nil {
+			t.Errorf("broadcast() should return an error for status code %d", statusCode)
+		}
+
+		if !body.readToEOF {
+			t.Errorf("broadcast() did not read response body to EOF for status code %d", statusCode)
+		}
 		if !body.closed {
 			t.Errorf("broadcast() leaked response body for status code %d: resp.Body.Close() was not called", statusCode)
 		}

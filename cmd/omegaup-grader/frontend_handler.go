@@ -828,7 +828,10 @@ func broadcast(
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return fmt.Errorf("read broadcast response body: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf(
 			"Request to broadcast failed with error code %d",
 			resp.StatusCode,
