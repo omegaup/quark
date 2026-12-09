@@ -231,6 +231,76 @@ func updateScoreboardLoop(
 	}
 }
 
+// newEventsHandler constructs the HTTP handler for WebSocket and SSE event streams.
+func newEventsHandler(
+	ctxProvider func() *common.Context,
+	b *broadcaster.Broadcaster,
+	client *http.Client,
+) http.Handler {
+	eventsMux := http.NewServeMux()
+	eventsMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		ctx := ctxProvider()
+
+		auth := requestAuthorization(r)
+
+		var transport broadcaster.Transport
+
+		if common.AcceptsMimeType(r, "text/event-stream") {
+			transport = broadcaster.NewSSETransport(w)
+		} else {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				ctx.Log.Error(
+					"Failed to upgrade connection",
+					map[string]any{
+						"err": err,
+					},
+				)
+				return
+			}
+			defer conn.Close()
+
+			transport = broadcaster.NewWebSocketTransport(
+				conn,
+				time.Duration(ctx.Config.Broadcaster.WriteDeadline),
+			)
+		}
+
+		subscriber, err := broadcaster.NewSubscriber(
+			ctx,
+			client,
+			mustParseURL(
+				ctx.Config.Broadcaster.FrontendURL,
+				"api/user/validateFilter/",
+			),
+			auth,
+			strings.Join(r.URL.Query()["filter"], ","),
+			transport,
+		)
+		if err != nil {
+			ctx.Log.Error(
+				"Failed to create subscriber",
+				map[string]any{
+					"err": err,
+				},
+			)
+			if upstream, ok := err.(*broadcaster.UpstreamError); ok {
+				w.WriteHeader(upstream.HTTPStatusCode)
+				w.Write(upstream.Contents)
+			}
+			return
+		}
+		if !b.Subscribe(subscriber) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer b.Unsubscribe(subscriber)
+
+		subscriber.Run()
+	})
+	return eventsMux
+}
+
 func main() {
 	flag.Parse()
 
@@ -320,67 +390,7 @@ func main() {
 		w.Write([]byte("{\"status\":\"ok\"}"))
 	})
 
-	eventsMux := http.NewServeMux()
-	eventsMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		ctx := broadcasterContext()
-
-		auth := requestAuthorization(r)
-
-		var transport broadcaster.Transport
-
-		if common.AcceptsMimeType(r, "text/event-stream") {
-			transport = broadcaster.NewSSETransport(w)
-		} else {
-			conn, err := upgrader.Upgrade(w, r, nil)
-			if err != nil {
-				ctx.Log.Error(
-					"Failed to upgrade connection",
-					map[string]any{
-						"err": err,
-					},
-				)
-				return
-			}
-			defer conn.Close()
-
-			transport = broadcaster.NewWebSocketTransport(
-				conn,
-				time.Duration(ctx.Config.Broadcaster.WriteDeadline),
-			)
-		}
-
-		subscriber, err := broadcaster.NewSubscriber(
-			ctx,
-			&client,
-			mustParseURL(
-				ctx.Config.Broadcaster.FrontendURL,
-				"api/user/validateFilter/",
-			),
-			auth,
-			strings.Join(r.URL.Query()["filter"], ","),
-			transport,
-		)
-		if err != nil {
-			ctx.Log.Error(
-				"Failed to create subscriber",
-				map[string]any{
-					"err": err,
-				},
-			)
-			if upstream, ok := err.(*broadcaster.UpstreamError); ok {
-				w.WriteHeader(upstream.HTTPStatusCode)
-				w.Write(upstream.Contents)
-			}
-			return
-		}
-		if !b.Subscribe(subscriber) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		defer b.Unsubscribe(subscriber)
-
-		subscriber.Run()
-	})
+	eventsMux := newEventsHandler(broadcasterContext, b, &client)
 	go b.Run()
 
 	var servers []*http.Server
