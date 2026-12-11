@@ -4,10 +4,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync/atomic"
 	"testing"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -471,5 +474,44 @@ func TestBroadcastRun(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBroadcastReusesHTTPConnection(t *testing.T) {
+	ctx := newGraderContext(t)
+
+	var connectionCount int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Errorf("Failed to read broadcast request body: %v", err)
+		}
+		w.Header().Set("Content-Type", "text/json; charset=utf-8")
+		if _, err := io.WriteString(w, `{"status":"ok"}`); err != nil {
+			t.Errorf("Failed to write broadcast response: %v", err)
+		}
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			atomic.AddInt32(&connectionCount, 1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+
+	ctx.Config.Grader.BroadcasterURL = server.URL
+	message := &broadcaster.Message{Message: "test message"}
+
+	for i := 0; i < 2; i++ {
+		if err := broadcast(ctx, client, message); err != nil {
+			t.Fatalf("broadcast() request %d failed: %v", i+1, err)
+		}
+	}
+
+	if got := atomic.LoadInt32(&connectionCount); got != 1 {
+		t.Errorf("expected both broadcast requests to reuse one HTTP connection, got %d connections", got)
 	}
 }
