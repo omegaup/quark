@@ -67,6 +67,27 @@ func broadcasterContext() *common.Context {
 	return globalContext.Load().(*common.Context)
 }
 
+// requestAuthorization selects one credential to forward to the frontend.
+// Prefer a non-empty API token, with an explicit header taking precedence over
+// the cookie used by browser WebSocket clients.
+func requestAuthorization(r *http.Request) broadcaster.Authorization {
+	if authorization := r.Header.Get("Authorization"); strings.HasPrefix(authorization, "token ") {
+		if token := strings.TrimPrefix(authorization, "token "); token != "" {
+			return broadcaster.Authorization{APIToken: token}
+		}
+	}
+
+	if token, err := r.Cookie("api_token"); err == nil && token.Value != "" {
+		return broadcaster.Authorization{APIToken: token.Value}
+	}
+
+	if ouat, err := r.Cookie("ouat"); err == nil {
+		return broadcaster.Authorization{Cookie: ouat.Value}
+	}
+
+	return broadcaster.Authorization{}
+}
+
 func mustParseURL(rawurl string, relative ...string) *url.URL {
 	parsed, err := url.Parse(rawurl)
 	if err != nil {
@@ -210,6 +231,76 @@ func updateScoreboardLoop(
 	}
 }
 
+// newEventsHandler constructs the HTTP handler for WebSocket and SSE event streams.
+func newEventsHandler(
+	ctxProvider func() *common.Context,
+	b *broadcaster.Broadcaster,
+	client *http.Client,
+) http.Handler {
+	eventsMux := http.NewServeMux()
+	eventsMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		ctx := ctxProvider()
+
+		auth := requestAuthorization(r)
+
+		var transport broadcaster.Transport
+
+		if common.AcceptsMimeType(r, "text/event-stream") {
+			transport = broadcaster.NewSSETransport(w)
+		} else {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				ctx.Log.Error(
+					"Failed to upgrade connection",
+					map[string]any{
+						"err": err,
+					},
+				)
+				return
+			}
+			defer conn.Close()
+
+			transport = broadcaster.NewWebSocketTransport(
+				conn,
+				time.Duration(ctx.Config.Broadcaster.WriteDeadline),
+			)
+		}
+
+		subscriber, err := broadcaster.NewSubscriber(
+			ctx,
+			client,
+			mustParseURL(
+				ctx.Config.Broadcaster.FrontendURL,
+				"api/user/validateFilter/",
+			),
+			auth,
+			strings.Join(r.URL.Query()["filter"], ","),
+			transport,
+		)
+		if err != nil {
+			ctx.Log.Error(
+				"Failed to create subscriber",
+				map[string]any{
+					"err": err,
+				},
+			)
+			if upstream, ok := err.(*broadcaster.UpstreamError); ok {
+				w.WriteHeader(upstream.HTTPStatusCode)
+				w.Write(upstream.Contents)
+			}
+			return
+		}
+		if !b.Subscribe(subscriber) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer b.Unsubscribe(subscriber)
+
+		subscriber.Run()
+	})
+	return eventsMux
+}
+
 func main() {
 	flag.Parse()
 
@@ -299,76 +390,7 @@ func main() {
 		w.Write([]byte("{\"status\":\"ok\"}"))
 	})
 
-	eventsMux := http.NewServeMux()
-	eventsMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		ctx := broadcasterContext()
-
-		var auth broadcaster.Authorization
-		if ouat, _ := r.Cookie("ouat"); ouat != nil {
-			auth.Cookie = ouat.Value
-		} else if authorization := r.Header.Get("Authorization"); strings.HasPrefix(authorization, "token ") {
-			auth.APIToken = strings.TrimPrefix(authorization, "token ")
-		} else if token, _ := r.Cookie("api_token"); ouat != nil {
-			// WebSockets don't allow to specify additional headers, which means that
-			// we need to also be able to send the API token through cookies.
-			auth.APIToken = token.Value
-		}
-
-		var transport broadcaster.Transport
-
-		if common.AcceptsMimeType(r, "text/event-stream") {
-			transport = broadcaster.NewSSETransport(w)
-		} else {
-			conn, err := upgrader.Upgrade(w, r, nil)
-			if err != nil {
-				ctx.Log.Error(
-					"Failed to upgrade connection",
-					map[string]any{
-						"err": err,
-					},
-				)
-				return
-			}
-			defer conn.Close()
-
-			transport = broadcaster.NewWebSocketTransport(
-				conn,
-				time.Duration(ctx.Config.Broadcaster.WriteDeadline),
-			)
-		}
-
-		subscriber, err := broadcaster.NewSubscriber(
-			ctx,
-			&client,
-			mustParseURL(
-				ctx.Config.Broadcaster.FrontendURL,
-				"api/user/validateFilter/",
-			),
-			auth,
-			strings.Join(r.URL.Query()["filter"], ","),
-			transport,
-		)
-		if err != nil {
-			ctx.Log.Error(
-				"Failed to create subscriber",
-				map[string]any{
-					"err": err,
-				},
-			)
-			if upstream, ok := err.(*broadcaster.UpstreamError); ok {
-				w.WriteHeader(upstream.HTTPStatusCode)
-				w.Write(upstream.Contents)
-			}
-			return
-		}
-		if !b.Subscribe(subscriber) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		defer b.Unsubscribe(subscriber)
-
-		subscriber.Run()
-	})
+	eventsMux := newEventsHandler(broadcasterContext, b, &client)
 	go b.Run()
 
 	var servers []*http.Server
