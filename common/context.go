@@ -76,6 +76,8 @@ type GraderConfig struct {
 	BroadcasterURL         string
 	GitserverURL           string
 	GitserverAuthorization string
+	FrontendURL            string
+	Secret                 string
 	V1                     V1Config
 	Ephemeral              GraderEphemeralConfig
 	CI                     GraderCIConfig
@@ -174,6 +176,8 @@ var defaultConfig = Config{
 		BroadcasterURL:         "https://omegaup.com:32672/broadcast/",
 		GitserverURL:           "https://gitserver.omegaup.com/",
 		GitserverAuthorization: "",
+		FrontendURL:            "https://omegaup.com",
+		Secret:                 "secret",
 		ChannelLength:          1024,
 		Port:                   11302,
 		RuntimePath:            "/var/lib/omegaup/",

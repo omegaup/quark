@@ -515,3 +515,109 @@ func TestBroadcastReusesHTTPConnection(t *testing.T) {
 		t.Errorf("expected both broadcast requests to reuse one HTTP connection, got %d connections", got)
 	}
 }
+
+func TestNotifyRunGradedSuccess(t *testing.T) {
+	ctx := newGraderContext(t)
+	ctx.Config.Grader.Secret = "test-secret"
+	called := false
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/run/notifyGraded/" {
+			t.Errorf("expected path /api/run/notifyGraded/, got %s", r.URL.Path)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("failed to parse form: %v", err)
+		}
+		if r.PostFormValue("token") != "test-secret" {
+			t.Errorf("expected token test-secret, got %s", r.PostFormValue("token"))
+		}
+		if r.PostFormValue("run_alias") != "test-guid-123" {
+			t.Errorf("expected run_alias test-guid-123, got %s", r.PostFormValue("run_alias"))
+		}
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	ctx.Config.Grader.FrontendURL = ts.URL
+
+	run := grader.RunInfo{
+		GUID: "test-guid-123",
+		Result: runner.RunResult{
+			Verdict: "AC",
+		},
+	}
+
+	if err := notifyRunGraded(ctx, ts.Client(), &run); err != nil {
+		t.Fatalf("notifyRunGraded failed: %v", err)
+	}
+	if !called {
+		t.Errorf("expected server to be called")
+	}
+}
+
+func TestNotifyRunGradedEmptyFrontendURL(t *testing.T) {
+	ctx := newGraderContext(t)
+	ctx.Config.Grader.FrontendURL = ""
+
+	run := grader.RunInfo{
+		GUID: "test-guid-123",
+	}
+	if err := notifyRunGraded(ctx, http.DefaultClient, &run); err != nil {
+		t.Fatalf("expected nil error, got: %v", err)
+	}
+}
+
+func TestNotifyRunGradedRetries(t *testing.T) {
+	ctx := newGraderContext(t)
+	ctx.Config.Grader.Secret = "test-secret"
+	attempts := 0
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts < 3 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	ctx.Config.Grader.FrontendURL = ts.URL
+
+	run := grader.RunInfo{
+		GUID: "test-guid-retry",
+	}
+
+	if err := notifyRunGraded(ctx, ts.Client(), &run); err != nil {
+		t.Fatalf("notifyRunGraded failed after retries: %v", err)
+	}
+	if attempts != 3 {
+		t.Errorf("expected 3 attempts, got %d", attempts)
+	}
+}
+
+func TestNotifyRunGradedExhaustsRetries(t *testing.T) {
+	ctx := newGraderContext(t)
+	ctx.Config.Grader.Secret = "test-secret"
+	attempts := 0
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+
+	ctx.Config.Grader.FrontendURL = ts.URL
+
+	run := grader.RunInfo{
+		GUID: "test-guid-fail",
+	}
+
+	if err := notifyRunGraded(ctx, ts.Client(), &run); err == nil {
+		t.Fatalf("expected error after exhausting retries, got nil")
+	}
+	if attempts != 3 {
+		t.Errorf("expected 3 attempts, got %d", attempts)
+	}
+}
