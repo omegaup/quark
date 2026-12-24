@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -371,6 +372,50 @@ func broadcastRun(
 	return nil
 }
 
+func notifyRunGraded(
+	ctx *grader.Context,
+	client *http.Client,
+	run *grader.RunInfo,
+) error {
+	if len(ctx.Config.Grader.FrontendURL) == 0 {
+		return nil
+	}
+	notifyURL := fmt.Sprintf(
+		"%s/api/run/notifyGraded/",
+		strings.TrimRight(ctx.Config.Grader.FrontendURL, "/"),
+	)
+
+	const maxRetries = 3
+	backoff := 500 * time.Millisecond
+	var lastErr error
+
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		resp, err := client.PostForm(
+			notifyURL,
+			url.Values{
+				"token":     {ctx.Config.Grader.Secret},
+				"run_alias": {run.GUID},
+			},
+		)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+			lastErr = fmt.Errorf("backend returned status %d", resp.StatusCode)
+		} else {
+			lastErr = err
+		}
+
+		if attempt < maxRetries-1 {
+			time.Sleep(backoff)
+			backoff *= 2
+		}
+	}
+
+	return fmt.Errorf("failed to notify backend after %d attempts: %w", maxRetries, lastErr)
+}
+
 func runPostProcessor(
 	ctx *grader.Context,
 	db *sql.DB,
@@ -388,6 +433,17 @@ func runPostProcessor(
 					map[string]any{
 						"err": err,
 						"run": run,
+					},
+				)
+			}
+		}
+		if run.Result.Verdict == "AC" {
+			if err := notifyRunGraded(ctx, client, run); err != nil {
+				ctx.Log.Error(
+					"Error notifying backend of graded run",
+					map[string]any{
+						"err": err,
+						"run": run.GUID,
 					},
 				)
 			}
